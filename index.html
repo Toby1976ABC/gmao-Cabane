@@ -1368,7 +1368,7 @@ const I = {
 
 const SUPA_URL     = 'https://imshktitkfqtszpuwcwf.supabase.co';
 const SUPA_CLE     = 'sb_publishable_cwqUBrPVCPJg77EAmS3dfA_Leuht5lQ';
-const SUPA_DOMAINE = '@gmao.cabane';   /* adresse technique, jamais affichée */
+const SUPA_DOMAINE = '@cabaneetcie.fr';   /* adresse technique, jamais affichée */
 const JKEY         = 'gmao-cabane-jeton';
 
 /* ------------------------------------------------- correspondance
@@ -1504,7 +1504,7 @@ const Api = {
   },
 
   async connecter(identifiant, mdp){
-    const email = String(identifiant||'').trim().toLowerCase().replace(/\s+/g,'') + SUPA_DOMAINE;
+    const _id = String(identifiant||'').trim().toLowerCase().replace(/\s+/g,''); const email = _id.indexOf('@') >= 0 ? _id : _id + SUPA_DOMAINE;
     const r = await fetch(SUPA_URL + '/auth/v1/token?grant_type=password', {
       method:'POST', headers:this.entetes(true), body: JSON.stringify({email, password: mdp})});
     const j = await r.json().catch(function(){ return {}; });
@@ -1518,7 +1518,7 @@ const Api = {
   /* vérifie un mot de passe sans toucher à la session en cours :
      sert à confirmer l'ancien avant d'en choisir un nouveau.         */
   async verifierMdp(identifiant, mdp){
-    const email = String(identifiant||'').trim().toLowerCase() + SUPA_DOMAINE;
+    const _id = String(identifiant||'').trim().toLowerCase(); const email = _id.indexOf('@') >= 0 ? _id : _id + SUPA_DOMAINE;
     try{
       const r = await fetch(SUPA_URL + '/auth/v1/token?grant_type=password', {
         method:'POST', headers:{apikey:SUPA_CLE,'Content-Type':'application/json'},
@@ -2760,7 +2760,7 @@ function tableView(o){
    jamais comparé ici, et le rôle affiché n'ouvre aucune porte à lui
    seul — chaque écriture est rejouée contre les droits côté base.
    Chacun se connecte avec son identifiant ; l'adresse technique qui
-   se cache derrière (identifiant@gmao.cabane) ne s'affiche nulle part
+   se cache derrière (identifiant@cabaneetcie.fr) ne s'affiche nulle part
    et n'est jamais saisie.                                            */
 
 /* SHA-256 pur JS (synchrone, sans dépendance à crypto.subtle qui exige
@@ -3568,191 +3568,78 @@ function noterRefus(id, refuse){
   }catch(e){}
 }
 
+/* ═══════════════════════════════════ ALERTES ntfy (remplace le push web)
+   Les alertes partent du serveur (Supabase → ntfy.sh) sur un sujet privé
+   commun à toute l'équipe : nouvelle demande, intervention créée / confiée
+   / terminée, et relance toutes les 24 h de ce qui n'est ni fait ni
+   programmé. Chacun s'abonne une fois dans l'appli ntfy de son téléphone.
+   Le sujet n'est jamais dans le code (dépôt public) : il est lu dans la
+   base, après connexion.                                              */
 const Push = {
-  sw: null,            /* l'enregistrement du service worker */
-  abonnement: null,    /* l'abonnement de CE navigateur, s'il existe */
-  cle: CLE_PUSH,
-  appareils: [],       /* les appareils abonnés du compte connecté */
-  occupe: false,
+  sujet: '', serveur: 'https://ntfy.sh', actif: true,
+  appareils: [], resume: null, chargement: false,
 
-  /* iPhone : le push n'existe que si l'application a été ajoutée à
-     l'écran d'accueil. On sait le dire au lieu de rester muet.        */
-  surIphone(){ return /iPad|iPhone|iPod/.test(navigator.userAgent || ''); },
-  installee(){
-    try{ return !!(window.matchMedia('(display-mode: standalone)').matches || navigator.standalone); }
-    catch(e){ return false; }
-  },
-  supporte(){
-    return !!('serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window);
-  },
-
-  /* l'état, en un mot, pour l'affichage */
-  /* ce compte a-t-il dit non sur CET appareil ? */
-  coupe(){ return !!(Auth.user && refusLocaux().indexOf(Auth.user.id) >= 0); },
-
-  etat(){
-    if(!this.supporte())
-      return this.surIphone() && !this.installee() ? 'iphone-a-installer' : 'impossible';
-    if(Notification.permission === 'denied') return 'refuse';
-    if(this.coupe())                          return 'coupe';
-    if(this.abonnement && this.mien())        return 'actif';
-    return 'a-activer';
-  },
-
-  /* l'abonnement de ce navigateur est-il bien rattaché au compte ouvert ?
-     Sur un appareil partagé, il a pu passer à quelqu'un d'autre.       */
-  mien(){
-    if(!Auth.user || !this.abonnement) return false;
-    const j = this.abonnement.toJSON ? this.abonnement.toJSON() : this.abonnement;
-    return this.appareils.some(a => a.endpoint === j.endpoint);
-  },
-
-  nomAppareil(){
-    const ua = navigator.userAgent || '';
-    const sys = /Android/.test(ua) ? 'Android'
-      : /iPhone|iPad|iPod/.test(ua) ? 'iPhone'
-      : /Windows/.test(ua) ? 'Windows'
-      : /Mac OS/.test(ua) ? 'Mac' : 'Ordinateur';
-    const nav = /Edg\//.test(ua) ? 'Edge'
-      : /OPR\//.test(ua) ? 'Opera'
-      : /Chrome\//.test(ua) ? 'Chrome'
-      : /Firefox\//.test(ua) ? 'Firefox'
-      : /Safari\//.test(ua) ? 'Safari' : 'navigateur';
-    return sys + ' — ' + nav;
-  },
-
-  /* Au démarrage : on installe le service worker et on regarde si ce
-     navigateur est déjà abonné. Aucune demande d'autorisation ici —
-     elle ne se fait que sur un geste de l'utilisateur.                */
   async init(){
-    if(!this.supporte()) return;
     try{
-      this.sw = await navigator.serviceWorker.register('sw.js', {scope: './'});
-      this.abonnement = await this.sw.pushManager.getSubscription();
-      navigator.serviceWorker.addEventListener('message', (e) => {
-        if(e.data && e.data.type === 'aller' && e.data.lien){
-          location.hash = e.data.lien;
-          if(Auth.user) App.render();
-        }
-      });
-      await this.listerAppareils();
-      /* le compte a pu changer sur ce téléphone : on rattache l'abonnement,
-         sauf si la personne qui vient d'ouvrir a coupé ses alertes ici. */
-      if(this.abonnement && Auth.user && !this.coupe() && !this.mien()){
-        try{ await this.enregistrer(this.abonnement); await this.listerAppareils(); }catch(e){}
+      const r = (await Api.rest('reglages?select=ntfy_sujet,ntfy_serveur,ntfy_actif&id=eq.1')) || [];
+      if(r[0]){
+        this.sujet = r[0].ntfy_sujet || '';
+        this.serveur = (r[0].ntfy_serveur || 'https://ntfy.sh').replace(/\/+$/, '');
+        this.actif = r[0].ntfy_actif !== false;
       }
-    }catch(e){ /* pas de service worker : on reste silencieux */ }
+    }catch(e){}
   },
+  oublier(){ this.sujet = ''; this.resume = null; },
+  etat(){ return this.sujet ? 'ntfy' : 'impossible'; },
+  lienWeb(){ return this.serveur + '/' + encodeURIComponent(this.sujet); },
+  lienAppli(){ return 'ntfy://' + this.serveur.replace(/^https?:\/\//, '') + '/' + encodeURIComponent(this.sujet); },
+  async basculer(){},
+  async activer(){ this.aide(); },
+  async desactiver(){},
+  async retirerAppareil(){},
 
-  async listerAppareils(){
-    if(!Auth.user) { this.appareils = []; return; }
-    try{
-      this.appareils = await Api.rest('abonnements_push?select=id,appareil,cree_le,endpoint' +
-        '&profil_id=eq.' + Auth.user.id + '&order=cree_le.desc');
-    }catch(e){ this.appareils = []; }
-  },
-
-  async enregistrer(sub){
-    const j = sub.toJSON ? sub.toJSON() : sub;
-    const cles = j.keys || {};
-    await Api.rpc('reclamer_appareil', {
-      p_endpoint: j.endpoint,
-      p_p256dh: cles.p256dh || b64depuis(sub.getKey('p256dh')),
-      p_auth:   cles.auth   || b64depuis(sub.getKey('auth')),
-      p_appareil: this.nomAppareil(),
+  /* la marche à suivre, en grand, avec le sujet à copier */
+  aide(){
+    if(!this.sujet) return toast("Alertes pas encore configurées par l'administrateur", 'err');
+    modal({
+      title: 'Recevoir les alertes sur son téléphone',
+      body: `<ol style="margin:0 0 14px 18px;padding:0;line-height:1.7;font-size:14px">
+          <li>Installer l'application gratuite <b>ntfy</b> (Play Store ou App Store).</li>
+          <li>Appuyer sur <b>+</b> puis saisir le sujet ci-dessous (serveur par défaut).</li>
+          <li>Valider : c'est fini, les alertes de la GMAO arrivent.</li></ol>
+        <div class="frow"><label>Sujet</label>
+          <input class="field" id="ntfySujet" readonly value="${esc(this.sujet)}" onclick="this.select()"></div>
+        <div class="hint">Ce sujet est réservé à l'équipe : ne le diffusez pas en dehors.
+          Sur ordinateur : <a href="${esc(this.lienWeb())}" target="_blank" rel="noopener">ouvrir dans le navigateur</a>.</div>`,
+      footer: `<button class="btn sec" onclick="Push.copier()">Copier le sujet</button>
+        <a class="btn sec" href="${esc(this.lienAppli())}">Ouvrir dans ntfy</a>
+        <div class="sp"></div><button class="btn" onclick="closeModal()">Fermer</button>`,
     });
   },
-
-  /* Activation — c'est le seul endroit où l'on demande l'autorisation,
-     toujours à la suite d'un clic.                                     */
-  async activer(){
-    if(this.occupe) return;
-    if(!this.supporte()){
-      return toast(this.surIphone()
-        ? "Sur iPhone : ouvrez le menu Partager, « Sur l'écran d'accueil », puis réessayez depuis l'icône."
-        : "Ce navigateur ne sait pas recevoir de notifications.", 'err');
-    }
-    this.occupe = true;
-    try{
-      if(!this.sw) this.sw = await navigator.serviceWorker.register('sw.js', {scope:'./'});
-      const perm = await Notification.requestPermission();
-      if(perm !== 'granted'){
-        toast(perm === 'denied'
-          ? "Notifications refusées pour ce site. À réautoriser dans les réglages du navigateur."
-          : "Autorisation non accordée.", 'err');
-        return;
-      }
-      let cle = this.cle;
-      try{ const c = await Api.rpc('cle_push_publique'); if(c) cle = c; }catch(e){}
-      this.abonnement = await this.sw.pushManager.getSubscription();
-      if(!this.abonnement){
-        this.abonnement = await this.sw.pushManager.subscribe({
-          userVisibleOnly: true, applicationServerKey: cleBinaire(cle)});
-      }
-      await this.enregistrer(this.abonnement);
-      if(Auth.user) noterRefus(Auth.user.id, false);
-      /* la case « prévenir sur le téléphone » de la fiche suit le geste */
-      if(Auth.user && Auth.user.notif_push === false){
-        Auth.user.notif_push = true;
-        Store.save();
-      }
-      await this.listerAppareils();
-      toast('Notifications activées sur cet appareil');
-    }catch(e){
-      toast("Activation impossible : " + ((e && e.message) || 'erreur inconnue'), 'err');
-    }finally{
-      this.occupe = false;
-      try{ App.render(); }catch(err){}
-    }
+  copier(){
+    try{ navigator.clipboard.writeText(this.sujet); toast('Sujet copié'); }
+    catch(e){ const el = $('#ntfySujet'); if(el){ el.select(); document.execCommand('copy'); toast('Sujet copié'); } }
   },
 
-  async desactiver(){
-    if(this.occupe) return;
-    this.occupe = true;
-    try{
-      const sub = this.abonnement || (this.sw && await this.sw.pushManager.getSubscription());
-      if(Auth.user) noterRefus(Auth.user.id, true);
-      if(sub){
-        const j = sub.toJSON ? sub.toJSON() : sub;
-        /* on ne retire que SA ligne : le collègue qui utilise le même
-           téléphone garde la sienne s'il en a une.                    */
-        try{ await Api.rpc('quitter_appareil', {p_endpoint: j.endpoint}); }catch(e){}
-      }
-      await this.listerAppareils();
-      toast('Alertes coupées pour ' + ((Auth.user || {}).nom || 'ce compte') + ' sur cet appareil');
-    }finally{
-      this.occupe = false;
-      try{ App.render(); }catch(err){}
-    }
+  interrupteur(){
+    return this.sujet
+      ? `<div style="font-size:13.5px;line-height:1.5">Alertes par <b>ntfy</b> pour toute l'équipe.
+          <button class="btn sm sec" style="margin-left:6px" onclick="closeModal();Push.aide()">Comment s'abonner</button></div>`
+      : `<span class="hint">Alertes pas encore configurées.</span>`;
+  },
+  banniere(){
+    if(!this.sujet) return '';
+    return `<button class="mbig" onclick="Push.aide()">
+      <b>${I.bell}Alertes sur ce téléphone</b>
+      <span class="s">Demandes, interventions, relances : abonnez-vous dans l'appli ntfy.</span></button>`;
   },
 
-  /* retirer un appareil depuis la liste (un téléphone perdu, par exemple) */
-  async retirerAppareil(id){
-    try{
-      await Api.rest('abonnements_push?id=eq.' + id, {method:'DELETE'});
-      await this.listerAppareils();
-      toast('Appareil retiré');
-      App.render();
-    }catch(e){ toast("Retrait impossible", 'err'); }
-  },
-
-  oublier(){ this.abonnement = null; this.appareils = []; this.resume = null; },
-
-  /* ------------------------------- vue d'ensemble, pour le responsable maintenance
-     Qui est joignable, et qu'est-ce qui est réellement parti. Chargé à la
-     demande : l'écran s'affiche tout de suite, les chiffres arrivent.    */
-  resume: null,
-  chargement: false,
   async chargerResume(){
     if(this.chargement) return;
     this.chargement = true;
     try{
-      const [abos, envois] = await Promise.all([
-        Api.rest('abonnements_push?select=profil_id,appareil'),
-        Api.rest('notifications?select=id,profil_id,titre,corps,cree_le,envoye_le,erreur' +
-                 '&order=cree_le.desc&limit=12'),
-      ]);
-      this.resume = {abos: abos || [], envois: envois || []};
+      const envois = await Api.rest('notifications?select=id,titre,corps,cree_le,envoye_le,erreur&order=cree_le.desc&limit=15');
+      this.resume = {abos: [], envois: envois || []};
     }catch(e){
       this.resume = {abos: [], envois: [], erreur: (e && e.msg) || 'lecture impossible'};
     }finally{
@@ -3760,145 +3647,34 @@ const Push = {
       try{ if(location.hash.indexOf('#/notifications') === 0) App.render(); }catch(err){}
     }
   },
-
-  /* qui recevra vraiment quelque chose, et qui ne recevra rien */
-  carteEquipe(){
-    if(!this.resume){ this.chargerResume(); return `<div class="card"><div class="card-b">
-      <div class="empty">Lecture des appareils…</div></div></div>`; }
-    const r = this.resume;
-    const parProfil = {};
-    r.abos.forEach(function(a){ (parProfil[a.profil_id] = parProfil[a.profil_id] || []).push(a.appareil || 'Appareil'); });
-    const gens = Auth.comptes().filter(u => u.actif);
-    const joignables = gens.filter(u => (parProfil[u.id] || []).length);
-    const muets = gens.filter(u => !(parProfil[u.id] || []).length);
-    const coupes = gens.filter(u => u.notif_push === false);
-
-    const nom = u => `${esc(u.nom)} <span style="opacity:.65">(${esc(u.identifiant)})</span>`;
-    return `<div class="card"><div class="card-h"><h2>Qui est prévenu sur son téléphone</h2>
-      <div class="sp"></div><span class="res">${joignables.length} sur ${gens.length}</span></div>
-      <div class="card-b">
-        ${joignables.length ? `<table class="mini">
-          <tr><th style="width:250px">Personne</th><th>Appareils</th></tr>
-          ${joignables.map(u => `<tr><td>${nom(u)}</td>
-            <td>${esc((parProfil[u.id] || []).join(' · '))}
-              ${u.notif_push === false ? ' <span class="chip c-amber">alertes coupées dans sa fiche</span>' : ''}</td></tr>`).join('')}
-        </table>` : `<div class="empty">${I.bell}Personne n'a encore activé les alertes sur son téléphone.</div>`}
-        ${muets.length ? `<div class="hint" style="margin-top:14px">
-          Pas encore d'appareil : ${esc(muets.map(u => u.nom).join(', '))}.
-          Chacun l'active lui-même en ouvrant la GMAO sur son téléphone — personne ne peut le faire à sa place.</div>` : ''}
-        ${coupes.length ? `<div class="hint" style="margin-top:8px">
-          Alertes coupées dans leur fiche : ${esc(coupes.map(u => u.nom).join(', '))}. Cela se règle dans « Équipe ».</div>` : ''}
-      </div></div>`;
-  },
-
-  /* ce qui est réellement parti — pas une simulation */
+  carteEquipe(){ return ''; },
   carteEnvois(){
     if(!this.resume){ this.chargerResume(); return ''; }
     const l = this.resume.envois;
-    const qui = id => { const u = Auth.comptes().find(x => x.id === id); return u ? u.nom : '—'; };
-    const quand = t => { const d = new Date(t); return fdate(t.slice(0,10)) + ' à ' +
+    const quand = t => { const d = new Date(t); return fdate(String(t).slice(0,10)) + ' à ' +
       String(d.getHours()).padStart(2,'0') + 'h' + String(d.getMinutes()).padStart(2,'0'); };
-    return `<div class="card"><div class="card-h"><h2>Dernières alertes</h2>
-      <div class="sp"></div><span class="res">ce qui est réellement parti</span></div>
+    return `<div class="card"><div class="card-h"><h2>Dernières alertes envoyées</h2>
+      <div class="sp"></div><span class="res">sur ntfy</span></div>
       <div class="card-b">
         ${l.length ? `<table class="mini">
-          <tr><th style="width:170px">Quand</th><th style="width:180px">Pour</th><th>Message</th><th style="width:130px">État</th></tr>
-          ${l.map(n => `<tr>
-            <td>${esc(quand(n.cree_le))}</td>
-            <td>${esc(qui(n.profil_id))}</td>
-            <td>${esc(n.titre)}${n.corps ? `<div class="sub">${esc(n.corps)}</div>` : ''}</td>
-            <td>${n.envoye_le
-              ? (n.erreur ? `<span class="chip c-amber">${esc(n.erreur)}</span>`
-                          : `<span class="chip c-ok"><i class="dot"></i>envoyée</span>`)
-              : `<span class="chip c-gray">en attente</span>`}</td></tr>`).join('')}
+          <tr><th style="width:170px">Quand</th><th>Message</th></tr>
+          ${l.map(n => `<tr><td>${esc(quand(n.cree_le))}</td>
+            <td>${esc(n.titre)}${n.corps ? `<div class="sub" style="white-space:pre-line">${esc(n.corps)}</div>` : ''}</td></tr>`).join('')}
         </table>` : `<div class="empty">${I.check}Aucune alerte envoyée pour l'instant.</div>`}
-        <div class="hint" style="margin-top:14px">Une alerte part à la seconde où une intervention est
-          confiée à quelqu'un — et à ce moment-là seulement. S'il n'a pas de téléphone abonné, la ligne
-          reste ici comme trace, sans rien envoyer.</div>
       </div></div>`;
   },
-
-  /* ---------------------------------------- l'interrupteur du compte
-     « Ce compte, sur cet appareil » : c'est la seule formulation qui
-     tienne quand deux personnes se connectent sur le même téléphone. */
-  interrupteur(){
-    const e = this.etat();
-    const actif = e === 'actif';
-    const possible = e === 'actif' || e === 'a-activer' || e === 'coupe';
-    const aide = {
-      'actif':              'Vous serez prévenu ici dès qu\'une intervention vous est confiée.',
-      'a-activer':          'Personne ne vous prévient sur cet appareil pour le moment.',
-      'coupe':              'Vous avez coupé vos alertes sur cet appareil. Les autres comptes ne sont pas concernés.',
-      'refuse':             'Ce navigateur bloque les alertes pour le site. À réautoriser dans ses réglages.',
-      'iphone-a-installer': "Sur iPhone : Partager, « Sur l'écran d'accueil », puis rouvrez la GMAO par l'icône.",
-      'impossible':         'Ce navigateur ne sait pas recevoir de notifications.',
-    }[e];
-    return `<label class="check ${possible ? '' : 'vd'}" style="align-items:flex-start">
-        <input type="checkbox" ${actif ? 'checked' : ''} ${possible ? '' : 'disabled'}
-          onchange="Push.basculer(this.checked)">
-        <span><b>M'alerter sur cet appareil</b>
-          <span style="display:block;color:var(--muted);font-size:12.5px;line-height:1.5;margin-top:2px">${esc(aide)}</span></span>
-      </label>`;
-  },
-  async basculer(veut){
-    if(veut) await this.activer(); else await this.desactiver();
-  },
-
-  /* ------------------------------------------------------ affichage */
-  /* bandeau discret sur l'accueil téléphone, tant que ce n'est pas fait */
-  banniere(){
-    const e = this.etat();
-    if(e === 'actif' || e === 'impossible' || e === 'coupe') return '';
-    if(e === 'refuse') return `<div class="mnote">${I.bell}<div>
-      <b>Notifications bloquées</b><span>Ce navigateur refuse les alertes pour ce site.
-      Autorisez-les dans ses réglages pour être prévenu d'une intervention.</span></div></div>`;
-    if(e === 'iphone-a-installer') return `<div class="mnote">${I.bell}<div>
-      <b>Être prévenu sur ce téléphone</b><span>Sur iPhone : bouton Partager, puis
-      « Sur l'écran d'accueil ». Ouvrez ensuite la GMAO par cette icône et activez les alertes.</span></div></div>`;
-    return `<button class="mbig" onclick="Push.activer()">
-      <b>${I.bell}Être prévenu sur ce téléphone</b>
-      <span class="s">Une alerte quand une intervention vous est confiée. Rien d'autre.</span></button>`;
-  },
-
-  /* carte complète, pour l'écran des réglages */
   carte(){
-    const e = this.etat();
-    const chip = {
-      'actif':              '<span class="chip c-ok"><i class="dot"></i>activées sur cet appareil</span>',
-      'coupe':              '<span class="chip c-gray">coupées pour votre compte ici</span>',
-      'a-activer':          '<span class="chip c-amber">pas encore activées ici</span>',
-      'refuse':             '<span class="chip c-red">bloquées par le navigateur</span>',
-      'iphone-a-installer': '<span class="chip c-amber">à installer sur l\'écran d\'accueil</span>',
-      'impossible':         '<span class="chip c-gray">non gérées par ce navigateur</span>',
-    }[e];
-    const bouton = e === 'actif'
-      ? `<button class="btn sec" onclick="Push.desactiver()">Couper mes alertes sur cet appareil</button>`
-      : ((e === 'a-activer' || e === 'coupe')
-          ? `<button class="btn" onclick="Push.activer()">${I.bell}M'alerter sur cet appareil</button>`
-          : '');
-    const aide = {
-      'coupe': "Vous avez coupé vos alertes sur cet appareil. C'est propre à votre compte : un collègue qui se connecte ici garde les siennes.",
-      'refuse': "Le navigateur a mémorisé un refus. Ouvrez ses réglages pour ce site et réautorisez les notifications.",
-      'iphone-a-installer': "Sur iPhone, les alertes n'existent que si l'application a été ajoutée à l'écran d'accueil : bouton Partager, « Sur l'écran d'accueil », puis rouvrez la GMAO par cette icône.",
-      'impossible': "Ce navigateur ne gère pas les notifications. Sur un téléphone Android, Chrome les gère ; sur iPhone, il faut installer l'application sur l'écran d'accueil.",
-    }[e] || "Une alerte part dès qu'une intervention vous est confiée — et seulement à ce moment-là.";
-
-    return `<div class="card"><div class="card-h"><h2>Alertes sur le téléphone</h2>
-      <div class="sp"></div>${chip}</div>
+    const ok = !!this.sujet;
+    return `<div class="card"><div class="card-h"><h2>Alertes ntfy</h2><div class="sp"></div>
+      ${ok ? '<span class="chip c-ok"><i class="dot"></i>actives</span>' : '<span class="chip c-amber">à configurer</span>'}</div>
       <div class="card-b">
-        <p style="margin:0 0 16px;color:var(--ink-2);font-size:13.6px">${esc(aide)}</p>
-        ${bouton}
-        ${this.appareils.length ? `<table class="mini" style="margin-top:16px">
-          <tr><th style="width:210px">Mes appareils prévenus</th><th>Ajouté le</th><th style="width:90px"></th></tr>
-          ${this.appareils.map(a => `<tr>
-            <td>${esc(a.appareil || 'Appareil')}</td>
-            <td>${fdate(String(a.cree_le).slice(0,10))}</td>
-            <td style="text-align:right"><button class="btn sm ghost"
-              onclick="Push.retirerAppareil(${a.id})" title="Retirer">${I.trash}</button></td></tr>`).join('')}
-        </table>` : `<div class="hint" style="margin-top:14px">Aucun appareil n'est encore prévenu pour votre compte.</div>`}
+        <p style="margin:0 0 14px;color:var(--ink-2);font-size:13.6px">Toute l'équipe abonnée reçoit : chaque nouvelle demande,
+          chaque intervention créée, confiée ou terminée, et une relance toutes les 24 h pour ce qui n'est ni fait ni programmé.</p>
+        ${ok ? `<button class="btn" onclick="Push.aide()">${I.bell}S'abonner sur son téléphone</button>` : ''}
       </div></div>`;
   },
 };
+
 
 /* ═══════════════════════════════════ LES BILANS PAR EMAIL ═══
    Côté écran. L'envoi lui-même se fait sur le serveur (fonction
@@ -7804,10 +7580,10 @@ function vNotifications(){
   const b = reglagesBilans();
   const f = FREQUENCES[b.frequence] || FREQUENCES.mensuel;
 
-  return `<div class="note">${I.bell}<div><b>Deux dispositifs, et deux seulement.</b>
-      Une alerte sur le téléphone du mécanicien quand une intervention lui est confiée — rien d'autre ne
-      le dérange. Et un bilan par email, à intervalle choisi, pour ceux qui suivent l'activité.
-      Pas de SMS : payant, intrusif, et le push fait le travail.</div></div>
+  return `<div class="note">${I.bell}<div><b>Les alertes passent par ntfy.</b>
+      Toute l'équipe abonnée est prévenue de chaque demande, de chaque intervention créée, confiée ou terminée,
+      et reçoit une relance toutes les 24 h pour ce qui n'est ni fait ni programmé. Les bilans s'éditent en PDF
+      depuis « Bilans des pannes ».</div></div>
 
     <div class="kpis">
       <div class="kpi ${Push.etat() === 'actif' ? 'ok' : ''}"><div class="ic">${I.phone}</div>
